@@ -3,6 +3,7 @@ baseURL: "https://rhanqtl.com/"
 title: rhanqtl's blog
 author: rhanqtl
 theme: adoc-live
+enableGitInfo: true
 
 # Navigation bar related configuration
 #sectionPagesMenu: main
@@ -68,6 +69,7 @@ security:
       - ^npx$
       - ^postcss$
       - ^asciidoctor$
+      - ^git$
 
 params:
   # label:
