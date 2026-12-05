@@ -4,7 +4,11 @@ date: 2026-12-05
 tags: ["android", "vpn", "clash"]
 ---
 
-我最近在自建了 Tailscale 网络之后，遇到一个比较棘手的问题：我需要同时通过 Tailscale 访问自己的内网、通过 OpenVPN Connect 访问公司的内网，但是 Android 手机有个尴尬的地方就是只有一个 VPN 通道。幸运的是，我们可以通过 FlClash 来合并两者。
+== 缘起
+
+我最近在自建了 Tailscale 网络之后，遇到一个比较棘手的问题：我需要同时通过 Tailscale 访问自己的内网、通过 OpenVPN Connect 访问公司的内网，而 Android 手机只有一个 VPN 通道。幸运的是，我们可以通过 FlClash 来合并两者。
+
+== 初始化配置
 
 创建一个文件并导入为 FlClash 配置：
 
@@ -16,6 +20,8 @@ profile:
 rules:
   - MATCH,DIRECT
 ----
+
+== 扩展配置
 
 长按导入的配置，点击弹出菜单中的“扩展”，然后点击“前往配置脚本”，点击右上角的 $$+$$ 号，在弹出的文本框中填入如下 JavaScript 代码：
 
@@ -88,3 +94,5 @@ function main(config) {
 |remote         |server、port
 |auth-user-pass |username、password
 |===
+
+大功告成！
