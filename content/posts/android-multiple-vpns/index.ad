@@ -1,0 +1,90 @@
+---
+title: "使用 FlClash 在 Android 上整合多个 VPN 出口"
+date: 2026-12-05
+tags: ["android", "vpn", "clash"]
+---
+
+我最近在自建了 Tailscale 网络之后，遇到一个比较棘手的问题：我需要同时通过 Tailscale 访问自己的内网、通过 OpenVPN Connect 访问公司的内网，但是 Android 手机有个尴尬的地方就是只有一个 VPN 通道。幸运的是，我们可以通过 FlClash 来合并两者。
+
+创建一个文件并导入为 FlClash 配置：
+
+[source,yaml]
+----
+mode: rule
+profile:
+  store-selected: true
+rules:
+  - MATCH,DIRECT
+----
+
+长按导入的配置，点击弹出菜单中的“扩展”，然后点击“前往配置脚本”，点击右上角的 $$+$$ 号，在弹出的文本框中填入如下 JavaScript 代码：
+
+[source,js]
+----
+function main(config) {
+  config.proxies = config.proxies || [];
+  config["proxy-groups"] = config["proxy-groups"] || [];
+  config.rules = config.rules || [];
+
+  config.proxies.push(
+    {
+      name: "Tailscale",
+      type: "tailscale",
+      hostname: "",    <1>
+      "auth-key": "",  <2>
+      udp: true,
+      "accept-routes": true
+    },
+    {
+      name: "Company",
+      type: "openvpn",
+      server: "",  <3>
+      port: -1,
+      proto: "",
+      cipher: "",
+      auth: "",
+      ca: "",
+      cert: "",
+      key: "",
+      "tls-crypt": "",
+    }
+  );
+
+  config["proxy-groups"].push(
+    {
+      name: "Tailscale",
+      type: "select",
+      proxies: ["Tailscale"]
+    },
+    {
+      name: "Company",
+      type: "select",
+      proxies: ["Company"]
+    }
+  );
+
+  config.rules.unshift(  <4>
+    "IP-CIDR,100.64.0.0/10,Tailscale,no-resolve",
+    "IP-CIDR6,fd7a:115c:a1e0::/48,Tailscale,no-resolve",
+    "DOMAIN-SUFFIX,ts.net,Tailscale",
+    `IP-CIDR,${COMPANY_NETWORK},Company,no-resolve`  <5>
+  );
+
+  return config;
+}
+----
+
+<1> 可以填自己喜欢的名字
+<2> 在 Tailscale 控制台的 `Settings > Keys` 创建的 auth key
+<3> 下列字段可以从 `.ovpn` 文件获取，见后文
+<4> 注意这里必须要用 ``unshift``，如果用 `push` 的话就会导致先匹配到 `MATCH` 这条通配规则，那就总是会走 `DIRECT` 模式。
+<5> 把 `COMPANY_NETWORK` 替换成公司内网的 IP
+
+如果你像我一样只有一个 `.ovpn` 文件，转换的规则也很简单，除了下表中列出的之外，其他的名字都相同：
+
+|===
+|ovpn 参数 | FlClash 字段
+
+|remote         |server、port
+|auth-user-pass |username、password
+|===
