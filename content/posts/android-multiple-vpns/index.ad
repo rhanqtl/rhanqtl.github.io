@@ -28,7 +28,7 @@ function main(config) {
 
   config.proxies.push(
     {
-      name: "Tailscale",
+      name: "Tailscale Default",
       type: "tailscale",
       hostname: "",    <1>
       "auth-key": "",  <2>
@@ -36,7 +36,7 @@ function main(config) {
       "accept-routes": true
     },
     {
-      name: "Company",
+      name: "Company Default",
       type: "openvpn",
       server: "",  <3>
       port: -1,
@@ -54,12 +54,12 @@ function main(config) {
     {
       name: "Tailscale",
       type: "select",
-      proxies: ["Tailscale"]
+      proxies: ["Tailscale Default"]
     },
     {
       name: "Company",
       type: "select",
-      proxies: ["Company"]
+      proxies: ["Company Default"]
     }
   );
 
