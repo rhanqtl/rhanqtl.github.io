@@ -1,0 +1,71 @@
+---
+title: "第 2 章：amo*、lr 和 sc"
+date: 2026-12-06
+summary: "介绍原子指令在香山中的实现"
+tags: ["atomic", "concurrency", "risc-v"]
+weight: 2
+---
+
+上一篇文章我们解读了 LLVM 和 glibc 中互斥锁的实现，本章介绍香山中是如何实现关键的指令的，前端（取指 + 译码）的部分此处忽略。
+
+NOTE: 我们采用的版本为 3c75c53.
+
+== Amo*
+
+`ScalaUopTable` 中会进行 micro-op (uop) 映射：
+
+[source,scala]
+----
+// src/main/scala/xiangshan/backend/vector/Decoder/Uop/ScalaUopTable.scala
+object ScalaUopTable {
+  val tableAType = AType.mapUopcode(
+    _.AMOADD_W  -> amoadd_w ,
+    _.LR_W      -> lr_w     ,
+    _.SC_W      -> sc_w     ,
+    // ...
+  )
+}
+----
+
+[source,scala]
+----
+// src/main/scala/xiangshan/backend/decode/opcode/Opcode.scala
+object Opcode {
+  trait AmoOpcodes extends Opcodes with LsuTrait {
+    val lr_w      = IntIType(SCALAR, NoALU.lr    , W, noALU)   + NoSpec + BlockBack
+    val sc_w      = IntRType(SCALAR, NoALU.sc    , W, noALU)   + NoSpec + BlockBack
+    val amoadd_w  = IntRType(SCALAR, WithALU.add , W, withALU) + NoSpec + BlockBack
+    // ...
+  }
+  // ...
+}
+----
+
+[source,scala]
+----
+// src/main/scala/xiangshan/mem/MemBlock.scala
+class MemBlockInlinedImp(outer: MemBlockInlined) extends LazyModuleImp(outer)
+  // ... mix-ins
+{
+  atomicsUnit.io.dcache <> dcache.io.lsu.atomics
+  // ...
+}
+
+// src/main/scala/xiangshan/mem/pipeline/AtomicsUnit.scala
+class AtomicsUnit(val param: ExeUnitParams)(implicit p: Parameters) extends XSModule
+  // ... mix-ins
+{
+  pipe_req.cmd := LookupTree(amoOpcode, List(
+    LSUOpType.AmoOp.lr   -> M_XLR,
+    LSUOpType.AmoOp.sc   -> M_XSC,
+    LSUOpType.AmoOp.add  -> M_XA_ADD,
+    // ...
+  ))
+  // ...
+}
+
+----
+
+link:src/main/scala/xiangshan/cache/dcache/mainpipe/AMOALU.scala[AMOALU] 会负责读出旧值、计算新值并写回缓存
+
+== Lr 和 Sc

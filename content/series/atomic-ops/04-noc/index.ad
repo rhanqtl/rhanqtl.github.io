@@ -1,0 +1,224 @@
+---
+title: "第 4 章：深入 NoC"
+date: 2026-12-03
+summary: "以 ZhuJiang、OpenNoC 和 P-Mesh 为例，讲解环形总线和 mesh 互联的实现"
+tags: ["mutex", "concurrency", "risc", "risc-v", "mesh", "noc"]
+weight: 4
+---
+
+== NoC 理论
+
+参考 Dally & Towles 的互连网络理论，工程上进行片上网络（NoC）选型时，通常围绕**延迟、带宽、拥塞与物理实现成本**关注以下 5 个核心指标：
+
+* **零负载延迟（Zero-load Latency, latexmath:[T_0]）**：无拥塞时的平均单程传输延迟下界
+* **网络直径（Diameter, latexmath:[H_{\max}]）**：最坏路径跳数，决定尾延迟与跨核同步公平性
+* **对分带宽与单核理想吞吐（Bisection Bandwidth latexmath:[B_{\text{bisec}}] & Ideal Throughput latexmath:[\Theta_{\text{ideal}}]）**：全网并发带宽天花板，决定拓扑的核数扩展上限
+* **饱和吞吐率与排队拐点（Saturation Throughput latexmath:[\Theta_{\text{sat}}] & Queuing Knee）**：有负载下的拥塞恶化规律与安全工作区
+* **动态能耗与物理开销（Energy & Physical Cost / PPA）**：每包传输能耗、路由器复杂度（节点度）与版图规整性
+
+=== 零负载延迟
+
+**零负载延迟**指网络在无流量竞争时，单个数据包从源节点传输到目的节点的平均延迟下界，由**头部传输延迟**（路由器流水级与链路延迟）和**串行化延迟**两部分组成：
+
+[latexmath]
+++++
+T_0 = (H_{\text{avg}} + 1) t_r + H_{\text{avg}} t_w + \frac{L}{B} \approx H_{\text{avg}} \cdot t_{\text{hop}} + \frac{L}{B}
+++++
+
+* latexmath:[H_{\text{avg}}]：均匀随机流量下的**平均跳数**（跨越的节点间物理链路数；严格计入源端注入站与目的端弹出站时共经过 latexmath:[H_{\text{avg}} + 1] 个路由器，工程一阶估算常省略端点常数项并将导线延迟 latexmath:[t_w] 并入单跳耗时 latexmath:[t_{\text{hop}}]）：
+** 站点数为 latexmath:[M] 的双向环：latexmath:[H_{\text{avg}} \approx \frac{M}{4} = \Theta(N)]
+** latexmath:[k \times k] 2D Mesh（异站均匀流量）：latexmath:[H_{\text{avg}} = \frac{2k}{3} = \Theta(\sqrt{N})]（若计入同站概率 latexmath:[1/k^2] 则为 latexmath:[\frac{2}{3}(k - \frac{1}{k})]）
+* latexmath:[t_{\text{hop}}]：**单跳流水延迟**。环形停靠点（Ring Stop）结构极简，环上直通常为 `1` 拍/跳；2D Mesh 路由器需完成多端口交叉仲裁与链路打拍，通常为 `2` 拍/跳。
+* latexmath:[L / B]：**串行化延迟**（包长 latexmath:[L] 除以物理通道位宽 latexmath:[B]）。例如在 `256-bit`（`32 B/cycle`）的 CHI `DAT` 数据通道上，传输 `64 B` 缓存行需 `64 / 32 = 2` 拍；而单 Flit 的 `REQ`/`RSP`/`SNP` 控制包仅为 `1` 拍。
+
+=== 网络直径
+
+**网络直径** latexmath:[H_{\max}] 是拓扑中任意两节点间最短路径的最大跳数：
+
+* 双向环（latexmath:[M] 个站点）：latexmath:[H_{\max} = \lfloor M / 2 \rfloor = \Theta(N)]
+* latexmath:[k \times k] 2D Mesh：latexmath:[H_{\max} = 2(k - 1) = \Theta(\sqrt{N})]
+
+latexmath:[H_{\text{avg}}] 决定平均访存延迟，而 latexmath:[H_{\max}] 决定**最坏情况延迟（latexmath:[T_{0,\max}]）、P99 长尾延迟以及各核访存延迟的一致性**。在互斥锁竞争、屏障（Barrier）同步以及跨核缓存行乒乓等场景下，整体推进速度往往受制于距离一致性点（PoC/PoS）或锁持有者最远的核心。
+
+=== 对分带宽与单核理想吞吐
+
+* **对分带宽 latexmath:[B_{\text{bisec}}]**：将网络切分为节点数相等的两半时，所有被切断物理通道的**双向总带宽最小值**（即跨越割面的单向通道总数 latexmath:[\times] 单通道位宽 latexmath:[B]）。
+* **单核理想吞吐 latexmath:[\Theta_{\text{ideal}}]**：假定完美路由均衡、无限缓冲且无队头阻塞时，受对分割面容量限制的每核最大可持续吞吐上界。
+
+在均匀随机流量下，全片 latexmath:[N] 个核心的流量平均有 latexmath:[1/2] 需要跨越对分割面（双向跨域总流量为 latexmath:[\frac{N}{2}\Theta]），由流量守恒 latexmath:[\frac{N}{2}\Theta \le B_{\text{bisec}}] 可得：
+
+[latexmath]
+++++
+\Theta_{\text{ideal}} = \frac{2 B_{\text{bisec}}}{N}
+++++
+
+* **双向环**：任意对切固定切断南北 2 段环路（共 `4` 条单向通道），latexmath:[B_{\text{bisec}} = 4B = O(1)]，因此 latexmath:[\Theta_{\text{ideal}} \propto 1/N]——**对分带宽为常数，不随核数扩展，是限制单环核数上限的根本瓶颈**。
+* **latexmath:[k \times k] 2D Mesh**（偶数 latexmath:[k]）：对切切断 latexmath:[k] 条双向链路（共 latexmath:[2k] 条单向通道），latexmath:[B_{\text{bisec}} = 2kB = O(\sqrt{N})]，因此 latexmath:[\Theta_{\text{ideal}} \propto 1/\sqrt{N}]，随核数增加的带宽稀释速度显著放缓。
+
+NOTE: 上式中的 latexmath:[\Theta_{\text{ideal}}] 是网络拓扑对分割面给出的**双向总吞吐上界**（例如 CHI 环路与网格链路上读写数据共用 `DAT` 通道，对应单核读 `RXDAT` + 写 `TXDAT` 合计）。若仅考察单向纯读或纯写流量，单核实际吞吐还受限于自身本地接口的单向位宽 latexmath:[B]（全双工合计为 latexmath:[2B]）。
+
+=== 饱和吞吐率与排队拐点
+
+前三个指标刻画的是拓扑的静态上界，而实际有负载运行时，吞吐与延迟呈现典型的**“曲棍球棒曲线”（Hockey-Stick Curve）**：
+
+* **实际饱和吞吐率 latexmath:[\Theta_{\text{sat}}]**：由于有限信用缓冲（如 CHI L-Credit）、队头阻塞（HOL Blocking）以及确定性路由的局部热点（如 2D Mesh XY 路由向中心链路汇聚，或单主存通道 `SN-F` 拥塞），网络在触及理论 latexmath:[\Theta_{\text{ideal}}] 之前就会提前饱和，通常 latexmath:[\Theta_{\text{sat}} \approx (50\% \sim 75\%) \cdot \Theta_{\text{ideal}}]。
+* **排队延迟与安全工作拐点**：将瓶颈链路或端口建模为排队系统，设有效负载利用率 latexmath:[\rho = \lambda / \mu_{\text{eff}}]（当前负载与实际饱和容量之比），有载平均延迟近似满足：
+
+[latexmath]
+++++
+T(\rho) \approx T_0 + W_q(\rho), \qquad W_q(\rho) \propto \frac{\rho}{1 - \rho}
+++++
+
+当利用率 latexmath:[\rho] 超过 **latexmath:[60\% \sim 70\%]（饱和拐点 / Knee）** 时，排队等待项 latexmath:[\frac{\rho}{1-\rho}] 从平缓线性区急剧转入双曲发散区，并在协议层诱发信用饥饿与 `RetryAck` 重试风暴。因此 NoC 容量规划（包括 `RN-F : HN-F : SN-F` 端口配比）必须确保峰值业务流量落在拐点左侧的线性安全区内。
+
+=== 动态能耗与物理开销
+
+片上互连不仅受性能约束，还直接决定芯片的 **PPA（Power, Performance, Area）** 与后端可实现性。单个数据包的动态传输能耗可表示为：
+
+[latexmath]
+++++
+E_{\text{pkt}} = (H_{\text{avg}} + 1) E_{\text{router}} + H_{\text{avg}} E_{\text{link}} \approx H_{\text{avg}} \cdot (E_{\text{router}} + E_{\text{link}})
+++++
+
+* **同构扩展看跳数**：在同一路由器微架构下，每包动态能耗近似正比于平均跳数（latexmath:[E_{\text{pkt}} \propto H_{\text{avg}}]）。
+* **异构选型看“节点度（Radix latexmath:[d]）vs. 跳数”权衡**：路由器内部交叉开关面积与仲裁功耗随端口数呈 latexmath:[O(d^2)] 增长：
+** 双向环停靠点仅为 3 端口（顺时针、逆时针、本地，latexmath:[d=3]）轻量级多路选择器，单跳 latexmath:[E_{\text{router}}] 与面积极小，小规模（4c–8c）下 PPA 最优；但核数增大后跳数按 latexmath:[O(N)] 线性暴涨，且长环折返走线易引发绕线拥塞与时序收敛困难。
+** 2D Mesh 路由器为多端口交叉开关（`N/S/E/W` 加 1～2 个本地口，latexmath:[d=5 \sim 6]），单节点面积和功耗较高；但全网 100% 同构、天然契合后端“铺瓷砖（Tile Abutment）”物理实现，且在 latexmath:[\ge 16] 核规模下凭借 latexmath:[O(\sqrt{N})] 的低跳数与邻接短走线在总能耗和主频时序上反超环形总线。
+
+=== 实例对比：ZhuJiang 与 OpenNoC
+
+以香山生态中同样遵循 **AMBA 5 CHI（Issue E.b）** 四通道协议、数据通道 `DAT` 位宽均为 **`256-bit`（`32 B/cycle`）** 的两款开源 NoC 为例：
+
+* **ZhuJiang（珠江）**：Chisel 实现的 **1D 双向双环**（`xijiang` 传输环 + `dongjiang` 分布式 LLC/目录）。版图上拉平为南北双行跑道（Racetrack）结构，每个逻辑 `HN-F` 常拆出南北两个环口（`hfpId = 0/1`），环站直通延迟 latexmath:[t_{\text{hop}} \approx 1] 拍；单环代码配置支持最多 16 核。
+* **OpenNoC（温榆河）**：纯 Verilog/SV 实现的 **2D Mesh**，采用天然无路由死锁的 **XY 维序路由**。每个网格交叉点（Crosspoint, `chi_xp_node`）为 **6×6 端口**（`N/S/E/W` 四向链路 + `P0/P1` 双本地 CHI 挂载口，单网格最大原生支持 `8×8 = 64 XP = 128` 个 CHI 节点），单跳延迟 latexmath:[t_{\text{hop}} \approx 2] 拍。
+
+==== 五大指标理论特征对照
+
+|===
+| 评估指标 | ZhuJiang（双向双环，latexmath:[M] 个 Stop） | OpenNoC（2D Mesh，latexmath:[k \times k] 个 XP）
+
+| **1. 零负载延迟** latexmath:[T_0] +
+（`64 B` 数据包，串行 `2` 拍）
+| latexmath:[H_{\text{avg}} \approx \frac{M}{4} = \Theta(N)]（注 1） +
+latexmath:[t_{\text{hop}} \approx 1] 拍，latexmath:[T_0 \approx \frac{M}{4} + 2]
+| latexmath:[H_{\text{avg}} = \frac{2k}{3} = \Theta(\sqrt{N})] +
+latexmath:[t_{\text{hop}} \approx 2] 拍，latexmath:[T_0 \approx \frac{4k}{3} + 2]
+
+| **2. 网络直径** latexmath:[H_{\max}]
+| latexmath:[\lfloor M / 2 \rfloor = \Theta(N)] +
+核数翻倍时最坏尾延迟线性恶化
+| latexmath:[2(k - 1) = \Theta(\sqrt{N})] +
+大规模众核下最坏跳数增长平缓
+
+| **3. 对分带宽** latexmath:[B_{\text{bisec}}] +
+**与单核理想吞吐** latexmath:[\Theta_{\text{ideal}}]
+| 固定切断 `4` 条单向通道： +
+latexmath:[B_{\text{bisec}} = 4B = 128\text{ B/c} = O(1)] +
+latexmath:[\Theta_{\text{ideal}} = \frac{256}{N}\text{ B/c}]（随核数成反比坍缩）
+| 偶数 latexmath:[k] 切断 latexmath:[2k] 条单向通道： +
+latexmath:[B_{\text{bisec}} = 2kB = 64k\text{ B/c} = O(\sqrt{N})] +
+latexmath:[\Theta_{\text{ideal}} = \frac{128k}{N}\text{ B/c}]（带宽随网格同步扩展）
+
+| **4. 饱和与拥塞特征**
+| 环上在途流量优先直通，轻中载利用率高；但高核数下环段易被吃满，单 `SN-F` 或低配比 `HN-F` 易诱发反压与 `RetryAck`
+| `k` 条跨区并行通道分散流量；XY 路由中心链路负载略高于边缘，需合理交错排布 `HN-F`/`SN-F` 将瓶颈利用率压在 `60%–70%` 拐点内
+
+| **5. 动态能耗与物理开销**
+| `3` 端口 Stop 极度轻量，4c–8c 面积与功耗极佳；`≥16c`（30+ Stop）跳数高、折返边绕线拥塞
+| `6×6` XP 单节点面积/功耗较大（实测 8×8 XP 仍仅占 64 核全片编译体量的 ~1%）；全网同构完美铺瓷砖，`≥16c` 能效与时序占优
+|===
+
+==== 不同核数规模（4c～64c）量化对比
+
+下表展示了在合理的 Uncore 配比（`RN-F : HN-F ≈ 2:1 ~ 4:1`，主存通道随核数扩展，`DAT` = `32 B/cycle`）下，两套方案从 4 核扩展至 64 核的各项指标演进：
+
+|===
+| 核数 | 方案与典型拓扑配置 | 站点数 | 平均跳数 latexmath:[H_{\text{avg}}] | 直径 latexmath:[H_{\max}] | 单程 latexmath:[T_0]（拍） | 对分带宽 latexmath:[B_{\text{bisec}}] | 单核理想吞吐 latexmath:[\Theta_{\text{ideal}}] | 选型定位
+
+| **4c**
+| **ZhuJiang** ^1^
+| 13 Stop
+| 3.25 _(1.6)_
+| 6
+| ~5.3 _(3.6)_
+| 128 B/c
+| 64 B/c
+| **极佳（单环甜点）**
+
+| **4c**
+| **OpenNoC**：2×2 Mesh（4 XP / 8 本地口）
+| 4 XP
+| 1.33
+| 2
+| ~4.7
+| 128 B/c
+| 64 B/c
+| 极佳（路由器开销略高于环）
+
+| **8c**
+| **ZhuJiang**：8 CC + 4 HN-F(8 HF) + 1–2 SN + 4 杂项
+| 21–22 Stop
+| 5.25 _(2.6)_
+| 10–11
+| ~7.3 _(4.6)_
+| 128 B/c
+| 32 B/c
+| **良好（单环舒适区上限）**
+
+| **8c**
+| **OpenNoC**：3×3 Mesh（9 XP / 18 本地口）
+| 9 XP
+| 2.00
+| 4
+| ~6.0
+| 192 B/c（注 2）
+| ~48 B/c
+| **优秀**
+
+| **16c**
+| **ZhuJiang**：16 CC + 4～8 HN-F + 2 SN + 4 杂项
+| 30–38 Stop
+| 7.5–9.5 _(3.8–4.8)_
+| 15–19
+| ~9.5–11.5
+| 128 B/c
+| 16 B/c
+| 可用，但触及单环带宽/能耗天花板
+
+| **16c**
+| **OpenNoC**：4×4 Mesh（16 XP / 32 本地口）
+| 16 XP
+| **2.67**
+| **6**
+| **~7.3**
+| **256 B/c**
+| **32 B/c**
+| **优秀（2D Mesh 甜点起点）**
+
+| **32c**
+| **OpenNoC**：6×6 Mesh（36 XP / 72 本地口）
+| 36 XP
+| **4.00**
+| **10**
+| **~10.0**
+| **384 B/c**
+| **24 B/c**
+| **良好**（ZhuJiang 已超单环上限）
+
+| **64c**
+| **OpenNoC**：8×8 Mesh（64 XP / 128 本地口）
+| 64 XP
+| **5.33**
+| **14**
+| **~12.7**
+| **512 B/c**
+| **16 B/c**
+| **主流众核方案**（对标 ARM CMN 8×8）
+|===
+
+^1^ 4 CC + 2 HN-F (4 HFp) + 1 SN + 4 杂项
+
+* **注 1（ZhuJiang 双口 `HF` 跳数）**：主数值按全环均匀随机流量 latexmath:[M/4] 计算（适用于全局地址哈希、`CC↔CC` DCT 转发及 `HF↔SN` 访存）；括号内斜体为单个逻辑 `HN-F` 共享目录/PoS 且 `CC` 定向路由至同侧近端 `hfpId` 时的理想单段 `CC→HN-F` 均值（latexmath:[\approx M/8]）。
+* **注 2（奇数网格与单端口上限）**：`3×3` 奇数网格无法按直线等分为两半，表中 `192 B/c` 按单列 `3` 条双向链路切分（`3:6` 分区）近似，严格 `4:5` 图对分需切 `4` 条链路（`256 B/c`）；此外 4c（`64 B/c`）与 8c Mesh（`48 B/c`）若跑单向纯读或纯写负载，单核吞吐实际受本地单向端口带宽 `32 B/c` 封顶。
+
+从表中可以清晰看到拓扑演进的分水岭：**4～8 核**时双向环对分带宽充裕、单跳仅 `1` 拍且硬件开销极低，是 ZhuJiang 的黄金区间；一旦进入 **16 核及以上**，单环恒定的 `128 B/c` 对分带宽与线性增长的跳数迅速成为瓶颈，而 OpenNoC 在 **64 核（8×8 Mesh）** 下仍能维持与 16 核单环相当的单核理想吞吐（`16 B/c`）和接近 8 核单环的平均跳数（`5.33` 跳）。

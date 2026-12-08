@@ -1,0 +1,466 @@
+---
+title: "第 3 章：M(O)ESI 协议和 AMBA CHI 协议"
+date: 2026-12-03
+summary: "介绍 M(O)ESI 缓存一致性协议和 AMBA CHI 片上互联协议"
+tags: ["mutex", "concurrency", "risc", "risc-v", "noc", "mesi", "moesi", "cache-coherence"]
+weight: 3
+draft: true
+---
+
+相信很多从业者应该都见过下面这张图：
+
+image::images/latency.png[]
+
+为了缓解 CPU 运算速度和内存访问速度不均衡的问题，现代体系结构引入了多级缓存，同时因为功耗墙的限制，又引入了多核，这就带来了缓存一致性的问题：如何确保多个副本是一致的、应该如何安全地更新？本章我们就介绍一下解决这个问题的 M(O)ESI 和 AMBA CHI 两种协议。
+
+
+== M(O)ESI 协议
+
+=== 状态
+
+MESI 及其扩展变体 MOESI 共定义了 5 种状态：
+
+- M -- Modified，当前缓存独占 cache line 的唯一副本，且进行了修改
+- O -- Owned，最多只有一份，可与 S 共存，当前缓存负责把 cache line 刷回下级缓存/主存
+- E -- Exclusive，当前缓存独占 cache line 的唯一副本，未进行修改
+- S -- Shared，当前缓存包含 cache line 的副本，并且可能还有其他副本
+- I -- Invalid，当前缓存不包含 cache line 的副本
+
+=== 命令
+
+M(O)ESI 命令非常精简，其命名基本符合规则 ``[触发源] [动词] [独占修饰]``：
+
+- 触发源（在共享总线上“请求即侦听”，任一核发出的 `Bus*` 广播会天然被其他所有核同时监听到）
+** `Pr`（Processor）：CPU 核对本地缓存发起的读写指令（命中时核内静默处理，缺失或无写权限时才触发下方的 `Bus*` 事务）
+** `Bus`（Bus）：挂上共享总线向全片广播的事务
+- 动词
+** `Rd`（Read）：读取数据
+** `Wr`（Write）：写请求
+** `Upgr`（Upgrade）：升级权限，本地已持有 `S`（或 MOESI 的 `O`）有效数据，发无数据广播令其他核副本失效并升级为 `M`
+** `WB`（WriteBack）：脏行淘汰写回
+** `Flush` / `FlushOpt`（数据投放动作）：负责截胡主存、把数据投放到总线上。区别在于 `Flush` 会**同时将数据刷回主存**，而 `FlushOpt` 仅做核间总线直传、**不写主存**
+- 尾部修饰
+** `X`（eXclusive）：独占，写缺失时广播，要求读回整行数据并同时将其他所有核的副本置为 `I`，自己直接进入 `M`
+
+为了实现 E，还需要一个 `Shared` 线。当某核广播 `BusRd` 时，只要其他任意核持有该行副本就会拉高 `Shared` 线，请求核看到后进入 `S`；若无人拉高则说明全片无人共享，请求核直接进入独占的 `E`. 从状态转换表来看，它带来的唯一的差异就是 I 可以直接变成 E，而变成 E 带来了两个实实在在的好处：
+
+* 在写入的时候可以更快一些（不需要广播 BusUpgr），否则就要 I → S 再 S → M
+* 其他的缓存请求同样的 cache-line 时不需要走到主存而是可以直接由 E 广播
+
+=== 状态转换
+
+下表列出了 M(O)ESI 中单个缓存行的状态转换，我们约定：
+
+* 行 = 起始状态，列 = 到达状态
+* `<...>` 表示核内本地/静默操作（不产生总线事务），`—` 表示自反转换，`✗` 表示协议不合法转换
+* `A [→ B]` 表示当收到 `A` 动作后（可以是 `Pr*` 或 `Bus*`），执行 B 动作，没有 B 表示核内静默完成、不产生总线流量
+
+[cols="1,2,2,2,2,2", options="header"]
+|===
+| 起始 \ 到达 | `I` | `S` | `E` | `M` | `O`
+
+| **`I`**
+| —
+|`PrRd → BusRd`（`Shared` 线拉高）
+|`PrRd → BusRd`（`Shared` 线未拉高）
+|`PrWr → BusRdX`
+| ✗
+
+| **`S`**
+a|
+- `<Evict>`
+- `BusRdX`
+- `BusUpgr`
+| —
+| ✗^1^
+| `PrWr → BusUpgr`
+| ✗
+
+| **`E`**
+a|
+- `<Evict>`
+- `BusRdX`
+a|
+- `BusRdX → FlushOpt`
+- `BusRd → FlushOpt`
+| —
+| `PrWr`
+| ✗
+
+| **`M`**
+a|
+- `<Evict> → BusWB`
+- `BusRdX → FlushOpt`
+| `BusRd → Flush` (MESI)
+| ✗
+| —
+| `BusRd → FlushOpt` (MOESI)
+
+| **`O`**
+a|
+- `<Evict> → BusWB`
+- `BusRdX → FlushOpt`
+- `BusUpgr`
+| `BusRd → FlushOpt`
+| ✗
+| `PrWr → BusUpgr`
+| —
+|===
+
+[.small]
+--
+^1^ 这是一个比较令人困惑的地方，我们可以从两个方向来看。从被动（即再没有其他副本）方向，Evict 是静默的，因此无法知道“没有其他副本”这个情况；从主动视角来看，要变成 E 的唯一理由就是要写入，在 M(O)ESI 中，这直接变成了 S → M.
+--
+
+== AMBA CHI 协议
+
+整个 AMBA CHI 协议可以认为由两个维度构成：
+
+* 责任分配：一个站点负责做什么
+* 状态机：一条 cache line 的状态是如何转换的
+
+因此我们会从角色定义、状态定义、命令和合法状态转换四个方面介绍它。
+
+=== 角色
+
+大体上，CHI 协议中分为 HN、RN、SN、MN 几类角色，它们又可以细分为“站点”：
+
+[cols="1,2,7"]
+|===
+| 角色 | 全称 | 职责
+
+| HN-F | Home Node Fully coherent        | 一般对应于 LLC，负责维护一致性目录（Snoop Filter，后文采用缩写 SF）、存储数据（CHI 规范里 HN-F 的 L3 数据阵列是可选的，如果把 L3 容量设为 0，HN-F 就会退化成“只有元数据表、没有数据”的纯一致性目录节点；但正常高性能配置下不会这样做），同时还会有 PoS（Point of Serialization）用于给事务定义顺序
+| RN-F | Request Node Fully coherent     | 一般对应于 core/core cluster，主动发起到 HN-F 的请求
+| SN-F | Subordinate Node Fully coherent | 一般对应于主存
+| HN-I | Home Node I/O                   | 负责非一致性 I/O 空间^1^ 的访问路由/保序（如外设桥/MMIO 入口）
+| RN-I | I/O Coherent Request Node                | 外设作为发起方，例如 DMA (Direct Memory Access)
+| SN-I | Subordinate Node I/O            | I/O 从节点和外设控制器^2^
+| MN   | Miscellaneous Node              | 处理 DVM (Distributed Virtual Memory) 事务^3^
+| RN-D | I/O Coherent Request Node with DVM support       | SMMU/IOMMU^4^
+|===
+
+[.small]
+--
+^1^ 外设寄存器通常有副作用（比如读一次清空 FIFO、写一次触发发包），不能缓存在 CPU Cache 里，也不存在“多核各自缓存一份需要同步”的问题，每次读写必须原样直达外设，并满足设备访问的顺序要求。
+
+^2^ 现实（如 ARM CMN）中，HN-I 往往就是一个 CHI 转 AXI 的桥，后面直接挂外设总线，如果后端外设本身挂在 AXI 总线上，HN-I 直接转 AXI 就结束了，系统里甚至不需要单独的 SN-I；只有当后端子系统也用 CHI 接口接入时，才由 HN-I 再转发给 SN-I，本文不深入探讨。
+
+^3^ 由于香山中没有用到，本文不展开，简单讲就是用于管理核间 TLB 和 L1i 一致性的机制，香山采用的是核间中断、各自刷新的方式。
+
+^4^ RN-I 和 RN-D 本身没有一致性缓存、不接收数据侦听，但可以向 HN-F 发起一致性读写。SMMU 和 IOMMU 实际上是一回事，就是给外设用的 MMU，x86/RISC-V/Linux 习惯叫 I/O MMU，而 Arm 习惯叫 SMMU（System MMU）。
+--
+
+TIP: 在 ZhuJiang 中会看到“HN-D”这样的名字，它通常是将 HN-I + DVM 节点 MN/DN + 配置/调试节点打包在一起，源自 Arm CMN，不是标准定义的。
+
+=== 状态
+
+CHI 中定义了 7 个状态，如下表：
+
+[cols="1,2,7"]
+|===
+| ID  | 全称                 | 含义
+
+| I   | Invalid              | 当前缓存不包含这个 cache line 的副本
+| SC  | Shared Clean         | 系统中可能存在这个 cache line 的多个副本，本副本在淘汰时不需要把数据写回下一级缓存/主存
+| SD  | Shared Dirty         | 系统中可能存在这个 cache line 的多个副本，本副本负责在淘汰时把数据写回下一级缓存/主存
+| UC  | Unique Clean         | 只有当前缓存包含这个 cache line 的唯一副本，淘汰时可以不写回下一级缓存/主存
+| UD  | Unique Dirty         | 只有当前缓存包含这个 cache line 的唯一副本，淘汰时必须写回下一级缓存/主存
+| UCE | Unique Clean Empty   | 类似于 UC，但是当前缓存没有有效数据^1^
+| UDP | Unique Dirty Partial | 类似于 UD，但是当前缓存只有部分脏数据^1^
+|===
+
+[.small]
+--
+^1^ 后文会介绍引入这两个状态的原因。
+--
+
+=== 命令
+
+CHI 的命令名基本符合规则 ``[Snp] [动词] [目标状态 / 语义] [粒度 / 转发后缀]``：
+
+* 无 `Snp` 前缀一般为 RN 主动发起（当然也有例外，例如 `ReadNoSnp` 是 HN-F 向 SN 发起），带 `Snp` 前缀一般是 HN-F 向 RN-F 发起
+* 动词
+** Read：读取数据
+** Write：写回数据
+*** WriteBack 写回并丢弃
+*** WriteClean 写回并保留
+*** WriteEvictFull 是专门给 non-inclusive LLC 配的“干净数据回收站”——用来把 L2 淘汰掉的干净只读数据塞进 LLC，避免只读数据永远进不了 L3、每次都掉回慢速 DDR
+*** WriteUnique 是“自己不留缓存（本地是 I），但要往一致性内存里写数据，让 HN-F 代劳把其他核 Cache 里的旧副本全清掉”的直写命令——它是 DMA（RN-I）和 CPU 非污染流式写（如 Arm STNP / x86 movnt）的专用通道。
+** Clean：先把脏数据写回下级缓存/主存，再改状态，不携带数据^1^
+** Make：不把脏数据写回下级缓存/主存，直接强改状态，不携带数据
+** Evict：驱逐
+* 目标状态，可以是 Shared、Unique、NotSharedDirty（除了 SD 之外的状态）、Invalid 和 Once，Once 的核心命令是 ReadOnce 及其触发的 SnpOnce / SnpOnceFwd，它是 WriteUnique 的孪生兄弟，意思是“这份数据我就看一眼、用完即扔，绝不存进我自己的 Cache，读完我依然是 I”
+** 唯一需要注意的“视角小坑”：SnpUnique / SnpShared / SnpNotSharedDirty / SnpClean 是直接照搬触发它的 Read* 命令名，所以 SnpUnique 意思是“别人要 Unique，你得赶紧变 I”，而不是让你变 Unique，由 Clean* / Make* 触发的维护/失效类侦听（SnpCleanInvalid、SnpMakeInvalid、SnpCleanShared）描述的则是被侦听核自身的目标动作与目标状态
+* 尾部修饰（粒度 / 优化）
+** Full：整行 64B
+** Ptl：部分字节
+** Fwd：启用 DCT (Direct Cache Transfer) 三角直传（如 SnpSharedFwd / SnpUniqueFwd）
+** NoSnp：跳过一致性侦听，直达主存 SN-F 或 MMIO（如 ReadNoSnp / WriteNoSnpPtl）
+
+[.small]
+--
+^1^ 不过 CleanUnique 有个例外，如果发起方处于 SD 状态时，不会刷数据，而是直接升级为 UD.
+--
+
+为了打破协议级环形依赖死锁（REQ 依赖 SNP，SNP 依赖 DAT/RSP 回传数据，若共用队列会死锁），CHI 还规定了每个站点有 4 个通道：
+
+* `REQ` 用于 RN-F 向 HN-F 或者 HN-F 向 SN-F 发起请求
+* `RSP` 用于响应 `REQ`、对 `SNP` 进行无数据回复、事务闭环确认 `CompAck`
+* `DAT` 用于传输数据（如有），`RSP` 和 `DAT` 通过 `TxnID` 和 `DBID` 跟原事务配对
+* `SNP` 用于 HN-F 向 RN-F 发消息
+
+四通道拥有物理或逻辑隔离的缓冲/虚通道（Virtual Channel / L-Credit 独立流控），它们的优先级为：DAT/RSP > SNP > REQ，且高优先级通道的消费端绝不能阻塞等待低优先级通道。上述 4 类通道还会细分 `TX`（transmit）和 `RX`（receive）两个方向：
+
+* RN-F 只有 6 个：TXREQ、TXRSP、TXDAT、RXRSP、RXDAT、RXSNP，不收 REQ，不发 SNP
+* RN-I 只有 5 个：TXREQ、TXRSP、TXDAT、RXRSP、RXDAT
+* RN-D 只有 6 个：TXREQ、TXRSP、TXDAT、RXRSP、RXDAT、RXSNP（仅用于接收 SnpDVMOp）
+* SN-F 只有 4 个：RXREQ、RXDAT、TXRSP、TXDAT
+* 即便是中枢 HN-F 通常也只有 7 个：不收 RXSNP
+
+=== 状态转换
+
+在开始之前，我们先介绍几条“公理”：
+
+* 单写多读：同一时刻，全片要么只有 1 个 RN-F 持有 $$U*$$（可静默写），要么若干个 RN-F 持有 $$S*$$（只读），绝不共存
+* 所有权守恒：只要数据改过了，全片最多只有 1 个节点负责写回下级缓存/主存，既不能凭空丢掉（除非显式发 Make* 声明不要旧数据了），也不能分裂成两份（可以通过 _PD 显式交接）
+* 按需传数据：例如某个 RN-F 发起了 CleanUnique，HN-F 发起 SnpCleanInvalid 时其他 RN-F 只有在 SD 状态下才需要传输数据
+
+由于 CHI 比较复杂，下表仅列出了合法的状态转换（`—` 表示自反转换，`✓` 表示合法，`✗` 表示非法），完整的版本见 <<chi-state-transitions>>。
+
+|===
+| 起始 \ 到达 | I | SC | UC | UD | SD | UCE | UDP
+
+| **I**       | — | ✓  | ✓  | ✓  | ✓  | ✓   | ✗
+| **SC**      | ✓ | —  | ✓  | ✓  | ✗  | ✓   | ✗
+| **UC**      | ✓ | ✓  | —  | ✓  | ✗  | ✗   | ✗
+| **UD**      | ✓ | ✓  | ✓  | —  | ✓  | ✗   | ✗
+| **SD**      | ✓ | ✓  | ✗  | ✓  | —  | ✓   | ✗
+| **UCE**     | ✓ | ✓  | ✓  | ✓  | ✗  | —   | ✓
+| **UDP**     | ✓ | ✗  | ✗  | ✓  | ✗  | ✗   | —
+|===
+
+我们现在回答一下之前遗留的问题：看上去 UCE/UDP 跟 UC/UD 比较相似，为什么还要单独引入呢？主要是为了改善以下三个问题：
+
+==== 整行覆盖写的过渡窗口
+
+假设 CPU 要进行整个 cache line 的覆盖写，于是发 MakeUnique 获取独占权。在 HN-F 的 Comp_UC 到了 L2 但核内 Store 单元的数据还没写进 L2 的这段时间（哪怕只隔几拍）能标成 UC 吗？绝对不能！如果改成 UC，那么这段时间窗口中别的核发来 SnpSharedFwd，L2 就会把垃圾数据通过 DCT 转发给别的核。
+
+CHI 之前的 ACE（已有 MakeUnique，但没有 UCE 状态）的处理就比较简单粗暴：必须在硬件接口上把 Snoop 通道直接反压挂起（Stall），直到本地写完变 UD 后才准处理 Snoop. 而在几十上百核的 Mesh NoC 上，“一边占着资源，一边反压阻塞 RXSNP 侦听通道”是高危死锁源。因此 CHI 增加了 UCE，并要求 UCE → UD 的窗口中给 SnpSharedFwd 回复 SnpResp_I 让 HN-F 去主存读取。
+
+==== CleanUnique 撞车丢数据
+
+假设 CC0（香山的术语，全称为 core cluster，目前是 1 hart + 1 L1 + 1 L2，为 RN-F 角色）发起了 CleanInvalid 的同时 CC1 发起了 CleanUnique，并且 CC0 的 Snoop 先于 CC1 的 Comp_UC 到达了 CC1. CC1 会先变成 Invalid，同时 HN-F 也已经把 CC1 标记为了全片的 Unique owner，这就有了不一致。这时候如果 CC2 发起了 ReadShared，HN-F 就会给 CC1 发送 SnpSharedFwd，但是实际上是无法得到数据的。
+
+AMBA 4 ACE 没有 UCE，而是增加了一个非常别扭的补丁：如果 CleanUnique 在途被别人 Snoop 失效成了 I，等最后收到 CleanUnique 的成功响应时，若你是局部写，不准把这行填进 Cache，本地必须继续维持 I 态（假装自己没拿到权限），然后重新发一条 ReadUnique. ACE 主要是广播或粗粒度侦听，“本地偷偷维持 I 态”问题不大；但 CHI 是为大规模精确目录设计的，“本地偷偷维持 I 态”在做协议形式化验证和目录状态对齐时就会非常拧巴。定义出 UCE 后，所有中间态在协议账面上就完全显式自洽了。
+
+==== 部分写不想读 DDR
+
+没有 UDP 时，如果你只想写 4B 又不想等 100ns 的 DDR 读，就只能使用 bypass 缓存的非分配直写（x86 WC Buffer + movnt / ACE 的 WriteUniquePtl），数据不进你自己的 L1/L2 Cache（本地保持 I），直接发一条带字节掩码的 WriteUniquePtl 把这 4B 推给互连/主存（顺便把别的核 Snoop 失效掉）。看上去很美，但是如果接下来要马上读取这个变量（比如 `store x, 1; load x`），下一次访问就会 L1/L2 Miss.
+
+AMBA 4 ACE 中，尽管写数据通道是有字节有效掩码引脚的，但侦听数据响应通道却没有掩码引脚。这意味着在 ACE 时代，只要你敢把数据放进 L1/L2 Cache，一旦别的核来 Snoop 你，你吐出去的必须是整整 64B 全有效数据，这是物理上的限制。到了 AMBA 5 CHI，Arm 把所有数据通道统一成了带 64-bit BE（Byte Enable）掩码的 DAT 通道，并新增了 SnpRespDataPtl_I_PD（部分字节侦听响应），这才从协议底层打通了“既不读 DDR、又能把 4B 局部脏数据合法缓存在本地 L1/L2”的 UDP 模式。
+
+//如果后面紧跟着的指令把结构体其余 60B 字段也陆续赋值了（p->y = 2; ...），64 个字节 mask 全部凑满 1，UDP 本地直接静默升级为 UD
+
+=== 案例研究
+
+==== LLC Cache Miss
+
+假设 CPU 正在执行 ``x++`` 并且 `x` 不在 L2 cache 中：
+
+[cols="1,7,2"]
+|===
+| No.               | 当前行为 | CC 状态
+
+| {counter:row-num} | 执行 `Load x`，查询 L1D 与 L2 均未命中                                                                                           | `I`
+| {counter:row-num} | L2 分配 MSHR^1^，向 HN-F 发送 `ReadNotSharedDirty`（或 `ReadShared`）                                               | `I`
+| {counter:row-num} | HN-F 查 LLC Miss + SF Miss，在 PoS 分配一条在途事务记录（HN-F MSHR）^2^，并向 `SN-F` 转发 `ReadNoSnp`（携带 `ReturnNID = CC`）                             | `I`
+| {counter:row-num} | `SN-F` 读 DDR 拿到 64B 数据，经 DMT（Direct Memory Transfer）直接向 CC 返回 `DAT: CompData_UC`（全片无人共享，顺手给独占干净态） | `I` → `UC`
+| {counter:row-num} | CC 将 64B 填入 L2/L1D，向 HN-F 回发 `CompAck` 闭环^3^，并将旧值 `x` 送入 CPU 寄存器，HN-F 会释放之前的 MSHR 记录                     | `UC`
+| {counter:row-num} | CPU 后端 ALU 执行 `x + 1`                                                                                                        | `UC`
+| {counter:row-num} | 执行 `Store x`（写入 `x + 1`）：检测到本地已是 `UC`，核内直接静默升级，0 NoC 流量                                                | `UC` → `UD`
+| {counter:row-num} | (后续) 缓存满触发替换淘汰，向 HN-F 发送 `WriteBackFull`，经过 `RSP: CompDBIDResp` 和 `DAT: CopyBackWrData_UD_PD` 之后，将最新 64B 写回下级/主存 | `UD` → `I`
+|===
+
+[.small]
+--
+^1^ 全称为 Miss Status Holding Register，它是缓存内部的一块硬件表格，每发生一次 miss，L2 就分配一个空闲槽位，在里面记下：[物理地址, 要干嘛, 哪条 CPU 指令在等它...]. 由于 RN-F 一般允许多个在途 MSHR 记录，所以就需要一个 TxnID 关联后续的数据包，而 HN-F 也需要一个类似的 ID（因为 RN-F 和 HN-F 有不同的空间），所以就引入了 DBID.
+
+^2^ 从上帝视角来看，确实只有一个核在访问这个数据，但是 HN-F 没有上帝视角，保险起见它需要记录这个在途事务，避免其他核访问时给出错误的结果。
+
+^3^ 片上 NoC 是无损网络，绝不丢包，所以只需要给 HN-F 回复，以闭环在途的事务，DMT 不需要 RSP，这也是 SN-F 没有 RXRSP 通道的原因。
+--
+
+在这个例子中有两个值得讨论的地方。
+
+为什么 DMT/DCT（Direct Cache Transfer）时数据要绕过 HN-F？这是因为现代多核 CPU 的 L3 普遍采用 non-inclusive 策略——既然请求核的 L1/L2 已经把这份数据存下来了，HN-F 还有 Snoop 的能力，就可以不需要存一份重复副本，省下宝贵的 L3 空间（且省了中转延迟）。等 CPU 的 L2 满了，通过 WriteBackFull 或 WriteEvictOrEvict 把缓存行踢出来时，HN-F 就会把这个 cache-line 存进自己的 SRAM，下次任意核再访问这一行时，直接 LLC Hit，由 HN-F 从自己的 Data SRAM 秒回 64B，根本不用访主存或 Snoop 别的核。
+
+为什么不用 ReadShared 而是使用 ReadNotSharedDirty？这是因为如果某个 CPU 核/L2 只实现了不支持 SD 状态，它就无法接收 SD_PD，因此 CHI-B 专门引入 ReadNotSharedDirty（以及 DoNotGoToSD 位）来在 CHI 互连上提供兼容性。
+
+TIP: 实际上 CHI-E 中引入了一个 DWT（Direct Write Transfer），本文不做展开。
+
+TIP: 我们不会讨论 volatile 变量的读写，这是因为（至少在 $$C++$$ 中）volatile 本质上是给编译器的限制，表示不允许删除内存访问，数据依然可以存放在 cache 中。
+
+==== 两个 core 竞争，LLC Cache Miss
+
+我们再考虑一种情况：两个 core 同时进行 `x++`（非原子，不考虑数据竞争），`x` 的初始值为 `0`：
+
+[cols="1,5,2,2"]
+|===
+| No.                | 行为 | CC0 状态 | CC1 状态
+
+| {counter:row-num2} | CC0、CC1 同时发 `ReadNotSharedDirty` 到 HN-F | `I` | `I`
+| {counter:row-num2} | 两条同地址请求撞上 PoS，假设 CC0 胜出，把 CC1 挂起在等待队列 | `I` | `I`
+| {counter:row-num2} | HN-F 查 LLC/SF 双 Miss，转发 `SN-F` | `I` | `I`
+| {counter:row-num2} | SN-F 经 DMT 返回 `CompData_UC` | `I` → `UC` | `I`
+| {counter:row-num2} | CC0 回 `CompAck`，释放 PoS 记录 | `UC` | `I`
+| {counter:row-num2} | PoS 放行 CC1：HN-F 查 SF 命中 CC0，发 `SnpNotSharedDirtyFwd` | `UC` | `I`
+| {counter:row-num2} | CC0 降为 `SC` 并经 DCT 把 `x` 转给 CC1，并向 HN-F 回复 `RSP: SnpResp_SC_Fwded_SC` | `SC` | `I` → `SC`
+| {counter:row-num2} | CC1 回 `CompAck` | `SC` | `SC`
+| {counter:row-num2} | 各自计算 `x+1`，执行 `Store x` 时发现自己都是 `SC`（不可写），双双发 `CleanUnique` | `SC` | `SC`
+| {counter:row-num2} | 两条 `CleanUnique` 再撞 PoS，假设 CC0 胜出，HN-F 先给 CC1 发 `SnpCleanInvalid` 令其失效，收到 CC1 的 `SnpResp_I` 后，再给 CC0 发 `Comp_UC` | `SC` | `SC` → `I`
+| {counter:row-num2} | CC0 拿 `Comp_UC` 后写入 `1` 变 `UD` 并回 `CompAck` | `SC` → `UC` → `UD` (`x=1`) | `I`
+| {counter:row-num2} | PoS 放行 CC1, 向 CC0 发 `SnpCleanInvalid` | `UD` | `I`
+| {counter:row-num2} | CC0 将 `x=1` 写回 | `UD` → `I` | `I`
+| {counter:row-num2} | HN-F 给 CC1 回复 `Comp_UC` | `I` | `I`
+| {counter:row-num2} | CC1 回复 `CompAck`，因为本地副本失效变为 `UCE` | `I` | `I` → `UCE`
+| {counter:row-num2} | CC1 写入，再发 `ReadUnique`，LLC 命中拿回 `x=1`，并进行覆盖写 | `I` | `UCE` → `UD`
+|===
+
+
+可以看到，即使硬件实现了严格的缓存一致性，非原子的 Read-Modify-Write 依然会发生更新丢失（最终 x=1 而非 2），缓存一致性只保证单次读写的全局可见性与同一地址写操作的全序性，不保证 RMW 的原子性。
+
+// 缓存行是 64B，而 Store x 只写 4B/8B；UCE 整行 64B 全是无效空字节。若 L2 不支持字节级脏掩码的 UDP 状态（如香山 CoupledL2），就无法只写 4B，可以直接从 UCE（或不维护常驻 UCE 的实现中先静默退回 I）重发 ReadUnique 把同行的其余 60B/56B 拉回来合并成完整的 UD 行（若硬件支持 UDP，则可直接 UCE → UDP 写入 4B，无需重发 ReadUnique；此外 CHI-E 新增 MakeReadUnique 正是为了消除 CleanUnique → UCE → ReadUnique 的二次往返）。
+
+TIP: CHI 允许的另一种方式是给未胜出的 RN-F 返回 `RetryAck`，当 HN-F（或 SN-F）内部的 MSHR/PoS 槽位满载或发生资源冲突时，它不能把请求硬堵在 RXREQ 入口（否则会反压堵死整个 NoC 路由链路），也不能让请求核盲目重发（会打爆带宽并导致远端核饿死）。因此 CHI 采用了乐观直发 + 动态协议信用机制：RN-F 首次发请求时置 AllowRetry=1；若 HN-F 满载，会立刻吞掉该包清空链路，并回复 RSP: RetryAck 让请求核原地挂起等待；待 HN-F 腾出并预留好槽位后，再主动发送 RSP: PCrdGrant“叫号”，RN-F 凭此 credit 置 AllowRetry=0 重发请求，确保一次必进、无活锁且不阻塞片上网络。
+
+// 为什么 HN-F 发完响应/转发指令后不能立刻释放 PoS? NoC 上 DAT/RSP（尤其是 DMT 从 SN-F 直发、DCT 从其他 RN-F 直发的数据包）与 HN-F 发出的 SNP 走不同路径、不同通道，网络不保序。若不等 CC0 回 CompAck 就放行 CC1 并向 CC0 发 SnpNotSharedDirtyFwd，侦听包可能比 DDR 的 CompData_UC 更早到达 CC0，导致对尚未落盘的数据进行侦听。
+
+=== 与 M(O)ESI 的差异
+
+主要有如下几点：
+
+* 传统 MESI 依赖共享总线广播（BusRd / BusRdX / BusUpgr），扩展性差，而 CHI 是基于片上网络（NoC）+ 目录（SF）+ 串行化点（PoS）的点对点分包协议，支持多核扩展以及 DMT/DCT 等优化
+* CHI 多了 UCE/UDP 将“独占权限”与“数据有效性”解耦
+* 传统总线 M(O)ESI 中 O 通常留在原修改核，而 CHI 可在读侦听时通过 SD_PD 将所有权动态转移给读请求核（如状态表中 I → SD）
+
+[appendix#chi-state-transitions]
+== 常见命令的 CHI 状态转换
+
+下表列出了常见的状态转换，同时我们约定：
+
+* 行 = 起始状态，列 = 到达状态
+* `<...>` 表示核内本地/静默操作（不发 CHI 命令），`—` 表示自反转换，`✗` 表示协议不合法转换
+* `+*+` 表示含 `Fwd` 转发变体，如 `+SnpShared*+` 表示 SnpShared 和 SnpSharedFwd
+* 表格中只显示直接路径，比如存在路径 `state~1~` → `state~2~` 和 `state~2~` → `state~3~`，表中只分别展示两条路径，不会合并 `state~1~` → `state~3~`（除非存在直接的路径）
+
+
+|===
+| 起始 \ 到达 | I | SC | UC | UD | SD | UCE | UDP
+
+| **I**
+| —
+a|
+- `ReadShared`
+- `ReadNotSharedDirty`
+- `ReadClean`
+a|
+- 全片无其他副本的情况下 ``ReadShared`` / `ReadNotSharedDirty` / `ReadClean`
+- `ReadUnique`
+a|
+- `ReadShared` / `ReadUnique` / ``ReadNotSharedDirty``，返回 `UD_PD`
+| ``ReadShared``，返回 `SD_PD` | CleanUnique / MakeUnique | ✗
+
+| **SC**
+a|
+- Evict / WriteEvictOrEvict
+- `SnpUnique*`
+- `SnpCleanInvalid`
+- `SnpMakeInvalid`
+- `<Silent Evict>`
+| —
+a|
+- `ReadUnique`
+- CleanUnique，令其他 `SC` 失效；若有 `SD` 核则令其刷回 HN-F/主存
+|``ReadUnique``，返回 UD_PD
+| ✗ | MakeUnique |✗
+
+| **UC**
+a|
+- `Evict` / `WriteEvictFull` / `WriteEvictOrEvict`
+- `SnpUnique*`
+- `SnpCleanInvalid`
+- `SnpMakeInvalid`
+- `<Silent Evict>`
+a|
+- `SnpClean*`
+- `SnpShared*` / `SnpNotSharedDirty*`
+- ``SnpCleanShared``，并选择降为 `SC`
+| —
+| `<Write>`
+| ✗ |✗|✗
+
+| **UD**
+a|
+- `WriteBackFull`
+- `SnpUnique*` / `SnpCleanInvalid` / `SnpMakeInvalid`
+a|
+- `SnpClean*`
+- ``SnpNotSharedDirty*``，交出所有权降为 `SC`
+- ``SnpShared*``，交出所有权降为 `SC`
+- `SnpCleanShared`（洗净并降 `SC`）
+a|
+- `WriteCleanFull`（洗净保留独占）
+- `SnpCleanShared`（洗净保留独占）
+| —
+a|
+- ``SnpShared*``，转发数据并保留所有权
+- `SnpClean*` | ✗| ✗
+
+| **SD**
+a|
+- `WriteBackFull`
+- `SnpUnique*` / `SnpCleanInvalid` / `SnpMakeInvalid`
+a|
+- `WriteCleanFull`
+- `SnpNotSharedDirty*` / `SnpClean*` / `SnpShared*` / `SnpCleanShared`
+| ✗
+| `CleanUnique`
+| — | MakeUnique |✗
+
+| **UCE**
+a|
+- `Evict` / `<Silent Evict>`
+- `SnpUnique*` / `SnpCleanInvalid` / `SnpMakeInvalid`
+- `SnpShared*` / `SnpClean*` / `SnpNotSharedDirty*` / `SnpCleanShared`
+a|
+- `ReadShared` / `ReadNotSharedDirty` / `ReadClean`（返回 `SC`）
+a|
+- `ReadUnique`
+- `ReadShared` / `ReadNotSharedDirty` / `ReadClean`（返回 `UC`）
+a|
+- `<Full Write>`（整行 64B 覆盖写）
+- `ReadUnique` / `ReadShared` / `ReadNotSharedDirty`（返回 `UD_PD`）
+| ✗
+| —
+| `<Partial Write>`
+
+| **UDP**
+a|
+- `WriteBackPtl`
+- `SnpUnique*` / `SnpCleanInvalid` / `SnpCleanShared` / `SnpShared*` / `SnpClean*` / `SnpNotSharedDirty*`（回 `SnpRespDataPtl_I_PD`）
+- `SnpMakeInvalid`
+| ✗
+| ✗
+a|
+- `<Write>`（补齐整行 64B）
+- `ReadUnique`（拉回底数与本地脏字节合并）
+| ✗
+| ✗
+| —
+|===
+
+其中：
+
+* MakeUnique 某种程度上属于一种优化：如果有覆盖写，直接丢弃更快
+* PD = Pass Dirty 移交脏数据所有权，即写回下级/主存的责任，不代表移交独占写权限
+* 发起 CleanInvalid / MakeInvalid 前，RN-F 需先将本地副本静默置 I（若为脏行且发 CleanInvalid，需先 WriteBackFull 写回变 I）
