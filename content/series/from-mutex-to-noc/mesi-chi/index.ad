@@ -1,9 +1,9 @@
 ---
-title: "第 3 章：M(O)ESI 协议和 AMBA CHI 协议"
+title: "第 2 章：M(O)ESI 协议和 AMBA CHI 协议"
 date: 2026-12-03
 summary: "介绍 M(O)ESI 缓存一致性协议和 AMBA CHI 片上互联协议"
 tags: ["mutex", "concurrency", "risc", "risc-v", "noc", "mesi", "moesi", "cache-coherence"]
-weight: 3
+weight: 2
 draft: true
 ---
 

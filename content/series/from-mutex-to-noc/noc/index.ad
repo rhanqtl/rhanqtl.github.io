@@ -1,9 +1,10 @@
 ---
 title: "第 4 章：深入 NoC"
-date: 2026-12-03
+date: 2026-12-08
 summary: "以 ZhuJiang、OpenNoC 和 P-Mesh 为例，讲解环形总线和 mesh 互联的实现"
 tags: ["mutex", "concurrency", "risc", "risc-v", "mesh", "noc"]
 weight: 4
+draft: true
 ---
 
 == NoC 理论

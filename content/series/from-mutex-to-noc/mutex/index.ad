@@ -4,6 +4,7 @@ date: 2026-12-03
 summary: "介绍互斥锁在 RISC-V Linux 上的实现原理"
 tags: ["mutex", "concurrency", "risc", "risc-v"]
 weight: 1
+draft: true
 ---
 
 == 引言
