@@ -1,5 +1,5 @@
 ---
-title: "第 3 章：AMO、Lr 和 Sc"
+title: "第 3 章：AMO 指令在香山中的实现"
 date: 2026-12-08
 summary: "介绍原子指令在香山中的实现"
 tags: ["atomic", "concurrency", "risc-v"]
